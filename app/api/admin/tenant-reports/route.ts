@@ -18,7 +18,8 @@ import { shapeTenantForOwner } from '@/lib/tenants';
 //   tenants.advance_amount   -> deposit held (no advance ledger exists)
 //   billing_ledgers.billing_month -> text "YYYY-MM"
 //   billing_ledgers.total_payable -> the billed amount; payments are not split by component, so
-//                                   this (not rent_amount alone) is what a payment clears
+//                                   this (not rent_amount alone) is what a payment clears.
+//                                   rent/service/extra/discount are also returned for DETAILS.
 //   billing_payments         -> one row per INSTALLMENT, paid_on is a date, method/note optional
 //
 // THREE queries total, regardless of tenant or month count: tenants (+ property join), ledgers in
@@ -29,7 +30,7 @@ import { shapeTenantForOwner } from '@/lib/tenants';
 const pad = (n: number) => String(n).padStart(2, '0');
 const monthKey = (year: number, month: number) => `${year}-${pad(month)}`;
 
-type MonthStatus = 'N/A' | 'Not Billed' | 'Upcoming' | 'Paid' | 'Partial' | 'Due';
+type MonthStatus = 'N/A' | 'Bill not generated' | 'Upcoming' | 'Paid' | 'Partial' | 'Due';
 
 function whole(value: unknown): number {
   const n = Number(value || 0);
@@ -95,7 +96,7 @@ export async function GET(request: NextRequest) {
     // 2. Ledgers in the month range for those tenants only.
     const { data: ledgerRows, error: ledgerError } = await supabaseAdminEngine
       .from('billing_ledgers')
-      .select('id, tenant_id, property_id, billing_month, rent_amount, total_payable, amount_paid, payment_status, paid_at')
+      .select('id, tenant_id, property_id, billing_month, rent_amount, service_charge, extra_charge, discount, total_payable, amount_paid, payment_status, paid_at')
       .in('tenant_id', tenantIds)
       .gte('billing_month', fromKey)
       .lte('billing_month', toKey);
@@ -128,6 +129,7 @@ export async function GET(request: NextRequest) {
       const months: {
         monthKey: string; billed: number; paid: number; due: number;
         status: MonthStatus; payments: any[]; installmentCount: number;
+        breakdown: { rent: number; serviceCharge: number; extraCharge: number; discount: number } | null;
       }[] = [];
 
       for (let m = fromMonth; m <= toMonth; m++) {
@@ -137,10 +139,16 @@ export async function GET(request: NextRequest) {
         const preMoveIn = !!moveInKey && key < moveInKey;
         const upcoming = key > currentKey && !ledger;
 
-        let billed = ledger ? whole(ledger.total_payable) : whole(t.monthly_rent);
+        let billed = ledger ? whole(ledger.total_payable) : 0;
         let paid = ledger ? whole(ledger.amount_paid) : 0;
         let due = Math.max(0, billed - paid);
         let status: MonthStatus;
+        const breakdown = ledger ? {
+          rent: whole(ledger.rent_amount),
+          serviceCharge: whole(ledger.service_charge),
+          extraCharge: whole(ledger.extra_charge),
+          discount: whole(ledger.discount),
+        } : null;
 
         if (preMoveIn) {
           billed = 0; paid = 0; due = 0;
@@ -149,9 +157,10 @@ export async function GET(request: NextRequest) {
           billed = 0; paid = 0; due = 0;
           status = 'Upcoming';
         } else if (!ledger) {
-          // A past/current month without an invoice is still money the tenant owes: the agreed
-          // monthly rent is the only billed figure we have until an invoice is created.
-          status = 'Due';
+          // No invoice exists for a past/current month. Showing the agreed rent as a billed figure
+          // would invent a bill; the honest answer is "not generated" with zeroes.
+          billed = 0; paid = 0; due = 0;
+          status = 'Bill not generated';
         } else if (paid >= billed) {
           status = 'Paid';
         } else if (paid > 0) {
@@ -166,6 +175,7 @@ export async function GET(request: NextRequest) {
           paid,
           due,
           status,
+          breakdown,
           // Always kept so the KPI is correct even in `summary` mode, where the rows themselves
           // are not sent to keep the payload small.
           installmentCount: installments.length,
