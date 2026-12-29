@@ -1,0 +1,155 @@
+import { NextResponse } from 'next/server';
+import type { NextRequest } from 'next/server';
+import { supabaseAdminEngine } from '@/lib/supabase-server';
+import { apiError } from '@/lib/api-response';
+import { assertOwnerCanWrite } from '@/lib/subscription';
+import { isTenantLoginBlocked } from '@/lib/tenant-access';
+import {
+  MAX_NOTE, cleanText, recordHistory, notifyChange, type SubmissionType,
+} from '@/lib/onboarding-checklist';
+
+// =====================================================================================
+// ONE ONBOARDING ITEM — submit, confirm, re-request.
+//
+// PATCH body { action: 'submit' | 'confirm' | 'rerequest', ... }
+//   submit   (tenant only): { submissionType: 'file'|'physical_handover', fileUrl?, fileName?, note? }
+//   confirm  (owner only):  { note? }  — timestamped; locks current version
+//   rerequest(owner only):  { reason } — works on 'submitted' OR a previously 'confirmed' item;
+//                                       bumps version and appends history, never erasing prior logs
+// =====================================================================================
+
+export async function PATCH(request: NextRequest, { params }: { params: Promise<{ itemId: string }> }) {
+  try {
+    const { itemId: id } = await params;
+    const ownerId = request.headers.get('x-rentmaster-uid');
+    const tenantId = request.headers.get('x-rentmaster-tenant-id');
+    if (!ownerId && !tenantId) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+
+    const body = await request.json();
+    const action = String(body?.action || '');
+
+    const query = supabaseAdminEngine.from('onboarding_items').select('*').eq('id', id);
+    const { data: item } = await (tenantId
+      ? query.eq('tenant_id', tenantId)
+      : query.eq('owner_id', ownerId!)).maybeSingle();
+    if (!item) return NextResponse.json({ error: 'Checklist item not found.' }, { status: 404 });
+
+    const now = new Date().toISOString();
+
+    if (tenantId) {
+      if (action !== 'submit') {
+        return NextResponse.json({ error: 'Tenants may only submit checklist items.' }, { status: 403 });
+      }
+      const { data: own } = await supabaseAdminEngine
+        .from('tenants').select('property_id, allow_login_unassigned')
+        .eq('id', tenantId).maybeSingle();
+      if (!own || isTenantLoginBlocked(own)) {
+        return NextResponse.json({ error: 'Your account is not linked to a property right now. Please contact your landlord.' }, { status: 403 });
+      }
+
+      // A confirmed item is locked until the owner explicitly re-requests it.
+      if (item.status === 'confirmed') {
+        return NextResponse.json({ error: 'This item is already confirmed. Ask your landlord to re-request it.' }, { status: 409 });
+      }
+      const submissionType: SubmissionType = body?.submissionType === 'file' ? 'file' : 'physical_handover';
+      const fileUrl = submissionType === 'file' ? cleanText(body?.fileUrl, 1000) : null;
+      if (submissionType === 'file' && !fileUrl) {
+        return NextResponse.json({ error: 'Upload a file first.' }, { status: 400 });
+      }
+      // Same submission type / file may be re-submitted for a rerequested item; bump version only
+      // when the owner asked for a fresh copy, not on ordinary edits of a pending submission.
+      const nextVersion = item.status === 'rerequested' ? Number(item.version) + 1 : Number(item.version);
+      const note = cleanText(body?.note, MAX_NOTE) || null;
+
+      const { data: updated, error } = await supabaseAdminEngine.from('onboarding_items').update({
+        submission_type: submissionType,
+        file_url: fileUrl,
+        file_name: submissionType === 'file' ? cleanText(body?.fileName, 200) || null : null,
+        status: 'submitted',
+        version: nextVersion,
+        note,
+        submitted_at: now,
+        updated_at: now,
+      }).eq('id', id).eq('tenant_id', tenantId).select('*').single();
+      if (error) return apiError(request, error);
+
+      await recordHistory({
+        itemId: id, tenantId, actorId: tenantId, actorRole: 'tenant', action: 'submitted',
+        version: nextVersion, submissionType, fileUrl,
+        fileName: updated.file_name, note,
+      });
+      notifyChange({
+        to: String(item.owner_id), audience: 'owner',
+        title: 'Tenant submitted an onboarding item',
+        body: `${item.title} is ready for your confirmation.`,
+        tag: `onboarding-submit-${id}`,
+      });
+      return NextResponse.json({ success: true, data: updated }, { status: 200 });
+    }
+
+    // --- Owner actions --------------------------------------------------------------
+    const guard = await assertOwnerCanWrite(request.headers.get('x-rentmaster-role'), ownerId);
+    if (!guard.ok) return NextResponse.json(guard.body, { status: guard.status });
+    const role = request.headers.get('x-rentmaster-role') || 'owner';
+
+    if (action === 'confirm') {
+      if (item.status !== 'submitted' && item.status !== 'rerequested') {
+        return NextResponse.json({ error: 'Only a submitted item can be confirmed.' }, { status: 409 });
+      }
+      const note = cleanText(body?.note, MAX_NOTE) || null;
+      const { data: updated, error } = await supabaseAdminEngine.from('onboarding_items').update({
+        status: 'confirmed', confirmed_at: now, confirmed_by: ownerId, note, updated_at: now,
+      }).eq('id', id).eq('owner_id', ownerId!).select('*').single();
+      if (error) return apiError(request, error);
+
+      await recordHistory({
+        itemId: id, tenantId: String(item.tenant_id), actorId: ownerId!, actorRole: role,
+        action: 'confirmed', version: Number(item.version), note,
+      });
+      notifyChange({
+        to: String(item.tenant_id), audience: 'tenant',
+        title: 'Owner confirmed an onboarding item',
+        body: `${item.title} has been confirmed.`,
+        tag: `onboarding-confirm-${id}`,
+      });
+      return NextResponse.json({ success: true, data: updated }, { status: 200 });
+    }
+
+    if (action === 'rerequest') {
+      // Works on 'submitted' OR an already-'confirmed' item (fresh copy / clarification later).
+      if (item.status !== 'submitted' && item.status !== 'confirmed' && item.status !== 'rerequested') {
+        return NextResponse.json({ error: 'Nothing has been submitted for this item yet.' }, { status: 409 });
+      }
+      const reason = cleanText(body?.reason, MAX_NOTE);
+      if (!reason) {
+        return NextResponse.json({ error: 'Give a reason for the re-request.' }, { status: 400 });
+      }
+      const nextVersion = Number(item.version) + 1;
+      const { data: updated, error } = await supabaseAdminEngine.from('onboarding_items').update({
+        status: 'rerequested',
+        version: nextVersion,
+        rerequest_reason: reason,
+        rerequested_at: now,
+        rerequested_by: ownerId,
+        updated_at: now,
+      }).eq('id', id).eq('owner_id', ownerId!).select('*').single();
+      if (error) return apiError(request, error);
+
+      await recordHistory({
+        itemId: id, tenantId: String(item.tenant_id), actorId: ownerId!, actorRole: role,
+        action: 'rerequested', version: nextVersion, reason,
+      });
+      notifyChange({
+        to: String(item.tenant_id), audience: 'tenant',
+        title: 'Owner requested an onboarding item again',
+        body: `${item.title}: ${reason}`,
+        tag: `onboarding-rerequest-${id}`,
+      });
+      return NextResponse.json({ success: true, data: updated }, { status: 200 });
+    }
+
+    return NextResponse.json({ error: 'Unknown action.' }, { status: 400 });
+  } catch (err) {
+    return apiError(request, err);
+  }
+}

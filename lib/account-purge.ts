@@ -120,6 +120,9 @@ export async function purgeOwnerAccount(id: string): Promise<PurgeResult> {
     // Per-tenant and per-property records.
     { table: 'reminders',                  column: 'owner_id',         values: owned },
     { table: 'documents',                  column: 'tenant_id',        values: tenantIds },
+  { table: 'onboarding_items',           column: 'tenant_id',        values: tenantIds },
+  { table: 'onboarding_item_history',    column: 'tenant_id',        values: tenantIds },
+  { table: 'onboarding_templates',       column: 'owner_id',         values: owned },
     { table: 'rent_revision_archives',     column: 'tenant_id',        values: tenantIds },
     { table: 'service_charge_breakdowns',  column: 'property_id',      values: propertyIds },
     { table: 'property_occupancy_history', column: 'property_id',      values: propertyIds },
