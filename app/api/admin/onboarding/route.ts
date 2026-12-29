@@ -14,9 +14,10 @@ import {
 //
 // GET  ?tenant_id=..   owner: items + history for their own tenant, plus their templates;
 //                      tenant: strictly their own items + history, no templates.
-// POST { tenant_id, template_id? | items?: string[] }
+// POST { tenant_id, template_id? | items?: string[], save_as_template?: string }
 //                      owner only: create a checklist from a reusable template, the built-in
-//                      defaults, or a custom list of item titles.
+//                      defaults (when blank), or a custom list of item titles. Optionally saves
+//                      that exact item list as a named reusable template for future tenants.
 // =====================================================================================
 
 export async function GET(request: NextRequest) {
@@ -95,10 +96,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Tenant not found.' }, { status: 404 });
     }
 
-    // Choose the item list: explicit custom items, a chosen template, or the built-in defaults.
+    // Choose the item list: explicit custom items, a chosen template, or (when blank) the built-in
+    // defaults. An empty custom field means "use the defaults", not "error".
     let titles: string[] = DEFAULT_TEMPLATE_ITEMS;
-    if (Array.isArray(body?.items)) {
+    if (Array.isArray(body?.items) && body.items.length) {
       titles = body.items.map((x: unknown) => cleanText(x, MAX_TITLE)).filter(Boolean);
+      if (!titles.length) titles = DEFAULT_TEMPLATE_ITEMS;
     } else if (body?.template_id) {
       const { data: tpl } = await supabaseAdminEngine.from('onboarding_templates')
         .select('items').eq('id', String(body.template_id)).eq('owner_id', ownerId).maybeSingle();
@@ -108,6 +111,15 @@ export async function POST(request: NextRequest) {
     titles = Array.from(new Set(titles)).slice(0, 50);
     if (!titles.length) {
       return NextResponse.json({ error: 'Add at least one checklist item.' }, { status: 400 });
+    }
+
+    // Optionally save the same item list as a named reusable template.
+    const templateName = cleanText(body?.save_as_template, 120);
+    if (templateName) {
+      const { error: tplErr } = await supabaseAdminEngine.from('onboarding_templates').insert([{
+        id: crypto.randomUUID(), owner_id: ownerId, name: templateName, items: titles,
+      }]);
+      if (tplErr) return apiError(request, tplErr);
     }
 
     // Idempotent: don't duplicate items that already exist for this tenant (e.g. a second click).
