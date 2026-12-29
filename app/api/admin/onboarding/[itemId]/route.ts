@@ -56,11 +56,22 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (item.status === 'deleted') {
         return NextResponse.json({ error: 'This item was deleted by the owner.' }, { status: 409 });
       }
-      const submissionType: SubmissionType = body?.submissionType === 'file' ? 'file' : 'physical_handover';
-      const fileUrl = submissionType === 'file' ? cleanText(body?.fileUrl, 1000) : null;
-      if (submissionType === 'file' && !fileUrl) {
-        return NextResponse.json({ error: 'Upload a file first.' }, { status: 400 });
+      // The owner decides what proof is required: 'photo', 'hard_copy' or 'both'. Pre-migration
+      // rows without request_type default to 'photo'. For 'both', BOTH controls are mandatory.
+      const requestedType = ['photo', 'hard_copy', 'both'].includes(item.request_type)
+        ? item.request_type : 'photo';
+      const wantsPhoto = requestedType === 'photo' || requestedType === 'both';
+      const wantsHardCopy = requestedType === 'hard_copy' || requestedType === 'both';
+      const fileUrl = wantsPhoto ? cleanText(body?.fileUrl, 1000) : null;
+      const hardCopy = body?.hardCopy === true;
+      if (wantsPhoto && !fileUrl) {
+        return NextResponse.json({ error: 'Upload a photo or file first.' }, { status: 400 });
       }
+      if (wantsHardCopy && !hardCopy) {
+        return NextResponse.json({ error: 'Confirm the hard-copy handover as well.' }, { status: 400 });
+      }
+      const submissionType: SubmissionType = wantsPhoto && wantsHardCopy
+        ? 'both' : wantsPhoto ? 'file' : 'physical_handover';
       // Same submission type / file may be re-submitted for a rerequested item; bump version only
       // when the owner asked for a fresh copy, not on ordinary edits of a pending submission.
       const nextVersion = item.status === 'rerequested' ? Number(item.version) + 1 : Number(item.version);
@@ -69,7 +80,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       const { data: updated, error } = await supabaseAdminEngine.from('onboarding_items').update({
         submission_type: submissionType,
         file_url: fileUrl,
-        file_name: submissionType === 'file' ? cleanText(body?.fileName, 200) || null : null,
+        file_name: wantsPhoto ? cleanText(body?.fileName, 200) || null : null,
+        hard_copy_confirmed: wantsHardCopy,
+        hard_copy_at: wantsHardCopy ? now : null,
         status: 'submitted',
         version: nextVersion,
         note,
@@ -149,6 +162,56 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         title: 'Owner requested an onboarding item again',
         body: `${item.title}: ${reason}`,
         tag: `onboarding-rerequest-${id}`,
+      });
+      return NextResponse.json({ success: true, data: updated }, { status: 200 });
+    }
+
+    if (action === 'set_request_type') {
+      const requestType = body?.request_type;
+      if (!['photo', 'hard_copy', 'both'].includes(requestType)) {
+        return NextResponse.json({ error: 'Choose photo, hard copy, or both.' }, { status: 400 });
+      }
+      if (item.status === 'deleted') {
+        return NextResponse.json({ error: 'This item is already deleted.' }, { status: 409 });
+      }
+      const nextVersion = Number(item.version) + 1;
+      const reason = cleanText(body?.reason, MAX_NOTE)
+        || `Owner changed the required proof to ${requestType}.`;
+      const { data: updated, error } = await supabaseAdminEngine.from('onboarding_items').update({
+        request_type: requestType,
+        status: 'pending',
+        submission_type: requestType === 'hard_copy' ? 'physical_handover' : 'file',
+        file_url: null,
+        file_name: null,
+        hard_copy_confirmed: false,
+        hard_copy_at: null,
+        submitted_at: null,
+        confirmed_at: null,
+        confirmed_by: null,
+        rerequest_reason: reason,
+        rerequested_at: now,
+        rerequested_by: ownerId,
+        version: nextVersion,
+        updated_at: now,
+      }).eq('id', id).eq('owner_id', ownerId!).select('*').single();
+      if (error) {
+        if (error.code === 'PGRST204' || error.code === '42703') {
+          return NextResponse.json({
+            success: false,
+            error: 'Request types need ADD_ONBOARDING_REQUEST_TYPES.sql to be run first.',
+          }, { status: 409 });
+        }
+        return apiError(request, error);
+      }
+      await recordHistory({
+        itemId: id, tenantId: String(item.tenant_id), actorId: ownerId!, actorRole: role,
+        action: 'rerequested', version: nextVersion, reason,
+      });
+      notifyChange({
+        to: String(item.tenant_id), audience: 'tenant',
+        title: 'Owner changed what is required for an onboarding item',
+        body: `${item.title}: ${reason}`,
+        tag: `onboarding-type-${id}`,
       });
       return NextResponse.json({ success: true, data: updated }, { status: 200 });
     }

@@ -128,13 +128,26 @@ export async function POST(request: NextRequest) {
     const have = new Set((existing || []).map((r: any) => String(r.title).toLowerCase()));
     const fresh = titles.filter((title) => !have.has(title.toLowerCase()));
 
+    const requestedType = ['photo', 'hard_copy', 'both'].includes(body?.request_type)
+      ? body.request_type
+      : 'photo';
     const rows = fresh.map((title) => ({
       id: crypto.randomUUID(), owner_id: ownerId, tenant_id: tenantId, title,
-      status: 'pending', version: 1, submission_type: 'physical_handover',
+      status: 'pending', version: 1,
+      request_type: requestedType,
+      submission_type: requestedType === 'hard_copy' ? 'physical_handover' : 'file',
     }));
     if (rows.length) {
       const { error } = await supabaseAdminEngine.from('onboarding_items').insert(rows);
-      if (error) return apiError(request, error);
+      if (error) {
+        if (error.code === 'PGRST204' || error.code === '42703') {
+          return NextResponse.json({
+            success: false,
+            error: 'Onboarding checklists need ADD_ONBOARDING_CHECKLIST.sql and ADD_ONBOARDING_REQUEST_TYPES.sql to be run first.',
+          }, { status: 409 });
+        }
+        return apiError(request, error);
+      }
       for (const row of rows) {
         await recordHistory({
           itemId: row.id, tenantId, actorId: ownerId, actorRole: request.headers.get('x-rentmaster-role') || 'owner',

@@ -12,7 +12,8 @@ import { notifyUser } from './notify';
 // =====================================================================================
 
 export type ItemStatus = 'pending' | 'submitted' | 'confirmed' | 'rerequested' | 'deleted';
-export type SubmissionType = 'file' | 'physical_handover';
+export type SubmissionType = 'file' | 'physical_handover' | 'both';
+export type RequestType = 'photo' | 'hard_copy' | 'both';
 
 export const MAX_NOTE = 1000;
 export const MAX_TITLE = 200;
