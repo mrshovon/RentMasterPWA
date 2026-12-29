@@ -11,11 +11,12 @@ import {
 // =====================================================================================
 // ONE ONBOARDING ITEM — submit, confirm, re-request.
 //
-// PATCH body { action: 'submit' | 'confirm' | 'rerequest', ... }
-//   submit   (tenant only): { submissionType: 'file'|'physical_handover', fileUrl?, fileName?, note? }
-//   confirm  (owner only):  { note? }  — timestamped; locks current version
-//   rerequest(owner only):  { reason } — works on 'submitted' OR a previously 'confirmed' item;
-//                                       bumps version and appends history, never erasing prior logs
+// PATCH body { action: 'submit' | 'confirm' | 'rerequest' | 'request_delete' | 'cancel_delete', ... }
+//   submit        (tenant only): { submissionType, fileUrl?, fileName?, note? }
+//   confirm       (owner only):  { note? } — timestamped; locks current version
+//   rerequest     (owner only):  { reason } — works on 'submitted' OR a previously 'confirmed' item
+//   request_delete(owner only):  { reason } — flags a duplicate/wrong item for super-admin approval
+//   cancel_delete (owner only):  withdraws a pending delete request
 // =====================================================================================
 
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ itemId: string }> }) {
@@ -47,9 +48,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         return NextResponse.json({ error: 'Your account is not linked to a property right now. Please contact your landlord.' }, { status: 403 });
       }
 
-      // A confirmed item is locked until the owner explicitly re-requests it.
+      // A confirmed item is locked until the owner explicitly re-requests it; a deleted item is
+      // gone from the workflow (it stays visible to the tenant as "Deleted by owner").
       if (item.status === 'confirmed') {
         return NextResponse.json({ error: 'This item is already confirmed. Ask your landlord to re-request it.' }, { status: 409 });
+      }
+      if (item.status === 'deleted') {
+        return NextResponse.json({ error: 'This item was deleted by the owner.' }, { status: 409 });
       }
       const submissionType: SubmissionType = body?.submissionType === 'file' ? 'file' : 'physical_handover';
       const fileUrl = submissionType === 'file' ? cleanText(body?.fileUrl, 1000) : null;
@@ -144,6 +149,45 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         title: 'Owner requested an onboarding item again',
         body: `${item.title}: ${reason}`,
         tag: `onboarding-rerequest-${id}`,
+      });
+      return NextResponse.json({ success: true, data: updated }, { status: 200 });
+    }
+
+    if (action === 'request_delete' || action === 'cancel_delete') {
+      if (item.status === 'deleted') {
+        return NextResponse.json({ error: 'This item is already deleted.' }, { status: 409 });
+      }
+      const reason = cleanText(body?.reason, MAX_NOTE);
+      if (action === 'request_delete') {
+        if (!reason) {
+          return NextResponse.json({ error: 'Give a reason for deleting this item.' }, { status: 400 });
+        }
+        if (item.delete_requested) {
+          return NextResponse.json({ error: 'A delete request is already pending for this item.' }, { status: 409 });
+        }
+      }
+      const patch: Record<string, unknown> = {
+        delete_requested: action === 'request_delete',
+        delete_reason: action === 'request_delete' ? reason : null,
+        delete_requested_at: action === 'request_delete' ? now : null,
+        delete_requested_by: action === 'request_delete' ? ownerId : null,
+        delete_rejection_reason: null,
+        updated_at: now,
+      };
+      const { data: updated, error } = await supabaseAdminEngine.from('onboarding_items')
+        .update(patch).eq('id', id).eq('owner_id', ownerId!).select('*').single();
+      if (error) {
+        if (error.code === 'PGRST204' || error.code === '42703') {
+          return NextResponse.json({
+            success: false,
+            error: 'Delete requests need ADD_ONBOARDING_DELETE_REQUESTS.sql to be run first.',
+          }, { status: 409 });
+        }
+        return apiError(request, error);
+      }
+      await recordHistory({
+        itemId: id, tenantId: String(item.tenant_id), actorId: ownerId!, actorRole: role,
+        action: 'delete_requested', version: Number(item.version), reason: reason || null,
       });
       return NextResponse.json({ success: true, data: updated }, { status: 200 });
     }

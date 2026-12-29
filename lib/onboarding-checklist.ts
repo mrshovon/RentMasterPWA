@@ -11,7 +11,7 @@ import { notifyUser } from './notify';
 // the request body. All three tables are created by ADD_ONBOARDING_CHECKLIST.sql.
 // =====================================================================================
 
-export type ItemStatus = 'pending' | 'submitted' | 'confirmed' | 'rerequested';
+export type ItemStatus = 'pending' | 'submitted' | 'confirmed' | 'rerequested' | 'deleted';
 export type SubmissionType = 'file' | 'physical_handover';
 
 export const MAX_NOTE = 1000;
@@ -44,7 +44,8 @@ export async function recordHistory(row: {
   tenantId: string;
   actorId: string;
   actorRole: string;
-  action: 'created' | 'submitted' | 'confirmed' | 'rerequested';
+  action: 'created' | 'submitted' | 'confirmed' | 'rerequested'
+        | 'delete_requested' | 'delete_approved' | 'delete_rejected';
   version: number;
   submissionType?: SubmissionType | null;
   fileUrl?: string | null;
