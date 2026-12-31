@@ -28,7 +28,7 @@ export const NOTICE_TARGETS = {
   admin: [
     '/admin', '/admin#overview', '/admin#analytics', '/admin#owners',
     '/admin#subscriptions', '/admin#payments', '/admin#buildings',
-    '/admin#payment-setup', '/admin#notices', '/admin#tickets', '/admin#messages',
+    '/admin#payment-setup', '/admin#notices', '/admin#banners', '/admin#tickets', '/admin#messages',
     '/admin#reset-log', '/admin#logs', '/admin#settings',
   ],
   // A mixed audience cannot be sent to a role-specific dashboard. Home only.

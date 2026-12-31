@@ -72,6 +72,7 @@ export async function savePopupList(key: string, rawItems: unknown): Promise<Pop
       bodyEn: item.bodyEn.slice(0, MAX_BODY),
       bodyBn: item.bodyBn.slice(0, MAX_BODY),
       imageUrl: parseImageUrl(raw?.imageUrl),
+      imageUrlMobile: parseImageUrl(raw?.imageUrlMobile),
     };
   });
 

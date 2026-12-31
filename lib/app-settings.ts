@@ -174,6 +174,8 @@ export const getTermsVersion = async (): Promise<string> => {
 // `updatedAt` is stamped server-side on every save and acts as the version id for the whole set:
 // the gates use it to tell "the same popups I already saw" from "the admin changed something".
 // -------------------------------------------------------------------------------------
+export type PopupPlacement = 'both' | 'mobile' | 'desktop';
+
 export interface PopupItem {
   id: string;
   active: boolean;
@@ -181,7 +183,12 @@ export interface PopupItem {
   titleBn: string;
   bodyEn: string;
   bodyBn: string;
+  /** Horizontal / wide image (desktop ≥1024px), and fallback for legacy single-image banners. */
   imageUrl: string | null;
+  /** Optional 9:16 vertical image for mobile (<1024px). Additive — old rows stay valid. */
+  imageUrlMobile?: string | null;
+  /** Which screen sizes may show this banner. Defaults to 'both' for every existing row. */
+  placement?: PopupPlacement;
 }
 
 export interface PopupSet {
@@ -220,12 +227,14 @@ export function normalisePopupItem(raw: RawPopupItem, fallbackId: string): Popup
     bodyEn: str(raw.bodyEn ?? raw.body),
     bodyBn: str(raw.bodyBn),
     imageUrl: raw.imageUrl ? String(raw.imageUrl) : null,
+    imageUrlMobile: raw.imageUrlMobile ? String(raw.imageUrlMobile) : null,
+    placement: raw.placement === 'mobile' || raw.placement === 'desktop' ? raw.placement : 'both',
   };
 }
 
 /** True when an item would render as a blank modal — no words in either language, no picture. */
 export const isPopupEmpty = (i: PopupItem) =>
-  !i.titleEn && !i.titleBn && !i.bodyEn && !i.bodyBn && !i.imageUrl;
+  !i.titleEn && !i.titleBn && !i.bodyEn && !i.bodyBn && !i.imageUrl && !i.imageUrlMobile;
 
 /**
  * Read a popup set, tolerating the pre-list shape.
