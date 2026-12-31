@@ -6,6 +6,7 @@ import { apiError } from '@/lib/api-response';
 import { checkTierPurchasable, findPendingSubmission, isStaleCheckout } from '@/lib/payments/eligibility';
 import { availablePaymentMethods, currentCredentials, createCharge } from '@/lib/payments/uddoktapay';
 import { cancelQuery } from '@/lib/payments/cancel-token';
+import { validateCoupon } from '@/lib/coupons';
 import { resolveAppBaseUrl, resolveApiBaseUrl } from '@/lib/public-url';
 
 // =====================================================================================
@@ -72,7 +73,31 @@ export async function POST(request: NextRequest) {
       );
     }
     const tier = check.tier;
-    const amount = Number(check.amount);
+    let amount = Number(check.amount);
+    let couponFields: Record<string, unknown> = {};
+    if (body?.couponCode) {
+      const quote = await validateCoupon(body.couponCode, uid, amount);
+      if ('error' in quote) {
+        return NextResponse.json(
+          { success: false, error: quote.error, code: quote.code },
+          { status: quote.status },
+        );
+      }
+      if (quote.free) {
+        return NextResponse.json({
+          success: false,
+          code: 'COUPON_FULL',
+          error: 'This coupon covers the full price — use Redeem coupon instead.',
+        }, { status: 400 });
+      }
+      amount = quote.payable;
+      couponFields = {
+        coupon_code: quote.coupon.code,
+        coupon_id: quote.coupon.id,
+        list_amount: quote.listAmount,
+        coupon_discount: quote.discount,
+      };
+    }
 
     const blocking = await findPendingSubmission(uid);
     if (blocking) {
@@ -124,6 +149,7 @@ export async function POST(request: NextRequest) {
         provider: 'uddoktapay',
         tier_id: tier.id,
         amount,
+        ...couponFields,
         // sender_msisdn / txn_id stay null: nobody has typed anything. Fulfilment fills the
         // gateway_* columns instead, and the Payments queue reads those for an online row.
         status: 'pending',

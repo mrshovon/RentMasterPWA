@@ -5,6 +5,7 @@ import { sendPushToUsers } from '@/lib/push-send';
 import { activateSubscription } from '@/lib/payments/activate';
 import { apiError } from '@/lib/api-response';
 import { shapeSubmission } from '@/lib/payments/submissions';
+import { redeemCouponForSubmission } from '@/lib/coupons';
 
 // =====================================================================================
 // PAYMENT SUBMISSIONS — ADMIN DECISION
@@ -65,6 +66,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         ref: `BKASH:${paymentId}`,
       });
       activatedTierName = tier?.name || existing.tier_id;
+      // Count the coupon once the money is actually approved (never at submission time).
+      await redeemCouponForSubmission(paymentId, existing.owner_id);
     }
 
     const updates: Record<string, any> = { updated_at: new Date().toISOString() };

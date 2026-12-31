@@ -6,6 +6,7 @@ import { DEFAULT_PROVIDER_ID } from '@/lib/payments/registry';
 import { encryptSubmissionFields, shapeSubmission, PaymentFieldError } from '@/lib/payments/submissions';
 import { validatePhone } from '@/lib/validate';
 import { checkTierPurchasable, findPendingSubmission } from '@/lib/payments/eligibility';
+import { validateCoupon } from '@/lib/coupons';
 import crypto from 'crypto';
 import { apiError } from '@/lib/api-response';
 
@@ -66,7 +67,7 @@ export async function POST(request: NextRequest) {
     if (!uid) return NextResponse.json({ error: 'Context matching identity missing.' }, { status: 400 });
 
     const body = await request.json();
-    const { tierId, amount, senderMsisdn, txnId } = body;
+    const { tierId, amount, senderMsisdn, txnId, couponCode } = body;
 
     if (!txnId?.trim()) return NextResponse.json({ success: false, error: 'The bKash transaction id is required.' }, { status: 400 });
     // The admin reconciles this submission against the bKash statement by number, so a
@@ -100,6 +101,35 @@ export async function POST(request: NextRequest) {
       ownerEmail = authRes?.user?.email || null;
     } catch { /* non-fatal: the queue enriches from listUsers anyway */ }
 
+    // With a coupon, the discount is computed server-side and overrides any client amount so
+    // admin approval and redemption always use the exact quoted figure. Without a coupon the
+    // existing manual flow is untouched (the admin reconciles the typed amount by eye).
+    let effectiveAmount = amount != null && amount !== '' ? Number(amount) : check.amount;
+    let couponFields: Record<string, unknown> = {};
+    if (couponCode) {
+      const quote = await validateCoupon(couponCode, uid, Number(check.amount));
+      if ('error' in quote) {
+        return NextResponse.json(
+          { success: false, error: quote.error, code: quote.code },
+          { status: quote.status },
+        );
+      }
+      if (quote.free) {
+        return NextResponse.json({
+          success: false,
+          code: 'COUPON_FULL',
+          error: 'This coupon covers the full price — use Redeem coupon instead.',
+        }, { status: 400 });
+      }
+      effectiveAmount = quote.payable;
+      couponFields = {
+        coupon_code: quote.coupon.code,
+        coupon_id: quote.coupon.id,
+        list_amount: quote.listAmount,
+        coupon_discount: quote.discount,
+      };
+    }
+
     const paymentId = crypto.randomUUID(); // no DB default on id — generate it here
     const { data: row, error: insertError } = await supabaseAdminEngine
       .from('payment_submissions')
@@ -113,7 +143,8 @@ export async function POST(request: NextRequest) {
           // The owner types what they say they paid; the admin reconciles it by eye before
           // approving, which is what makes accepting a client value safe HERE and not on the
           // gateway path. check.amount is the discounted price they were quoted.
-          amount: amount != null && amount !== '' ? Number(amount) : check.amount,
+          amount: effectiveAmount,
+          ...couponFields,
           // Encrypted at rest — the payer's number and the transaction id together tie a person
           // to a financial transaction. Decrypted back for the owner and the admin queue by
           // shapeSubmission(). See lib/payments/submissions.ts.

@@ -5,6 +5,7 @@ import { logEvent } from '../logger';
 import { activateSubscription } from './activate';
 import { currentCredentials, verifyPayment, type VerifyPaymentResult } from './uddoktapay';
 import { recalcPlanInvoice, activateBuildingTerm } from '../building-plan';
+import { redeemCouponForSubmission } from '../coupons';
 
 // =====================================================================================
 // UDDOKTAPAY FULFILMENT — the one function that turns a paid invoice into a live plan.
@@ -152,6 +153,8 @@ async function fulfilOwnerSubscription(
     amountPaid: Number(row.amount || 0),
     ref: `UDDOKTA:${invoiceId}`,
   });
+  // Count the coupon once money is confirmed (claim above guarantees this runs at most once).
+  await redeemCouponForSubmission(row.id, row.owner_id);
 
   await supabaseAdminEngine
     .from('payment_submissions')
