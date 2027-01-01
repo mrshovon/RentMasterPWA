@@ -20,12 +20,15 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const patch: Record<string, any> = {};
     if (typeof body?.active === 'boolean') patch.active = body.active;
     if (body?.code !== undefined || body?.discount_type !== undefined || body?.discount_value !== undefined
-      || body?.usage_mode !== undefined || body?.expires_at !== undefined) {
+      || body?.usage_mode !== undefined || body?.visibility !== undefined
+      || body?.target_owner_id !== undefined || body?.expires_at !== undefined) {
       const merged = {
         code: body?.code,
         discount_type: body?.discount_type,
         discount_value: body?.discount_value,
         usage_mode: body?.usage_mode,
+        visibility: body?.visibility,
+        target_owner_id: body?.target_owner_id,
         expires_at: body?.expires_at,
         active: body?.active,
       };
@@ -41,6 +44,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         discount_type: merged.discount_type ?? existing.discount_type,
         discount_value: merged.discount_value ?? existing.discount_value,
         usage_mode: merged.usage_mode ?? existing.usage_mode,
+        visibility: merged.visibility ?? existing.visibility,
+        target_owner_id: merged.target_owner_id === undefined ? existing.target_owner_id : merged.target_owner_id,
         expires_at: merged.expires_at === undefined ? existing.expires_at : merged.expires_at,
         active: merged.active ?? existing.active,
       });

@@ -11,6 +11,7 @@ import { supabaseAdminEngine } from './supabase-server';
 
 export type DiscountType = 'percent' | 'amount';
 export type UsageMode = 'multi' | 'single_per_user';
+export type CouponVisibility = 'public' | 'specific_user' | 'hidden';
 
 export interface CouponRow {
   id: string;
@@ -18,10 +19,24 @@ export interface CouponRow {
   discount_type: DiscountType;
   discount_value: number;
   usage_mode: UsageMode;
+  visibility: CouponVisibility;
+  target_owner_id: string | null;
   active: boolean;
   expires_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Safe display shape for the owner's coupon picker — no internal ids or targeting data. */
+export interface AvailableCoupon {
+  code: string;
+  discountType: DiscountType;
+  discountValue: number;
+  usageMode: UsageMode;
+  discount: number;
+  payable: number;
+  free: boolean;
+  expiresAt: string | null;
 }
 
 export interface CouponView extends CouponRow {
@@ -43,7 +58,16 @@ export function isCouponSchemaError(err: any): boolean {
 }
 
 export const COUPON_SCHEMA_MESSAGE =
-  'Subscription coupons are not provisioned yet — run ADD_SUBSCRIPTION_COUPONS.sql first.';
+  'Subscription coupons are not provisioned yet — run ADD_SUBSCRIPTION_COUPONS.sql and ADD_COUPON_VISIBILITY.sql first.';
+
+/** One discount formula for the picker, the quote, and every payment path. */
+export function couponDiscountFor(baseAmount: number, coupon: Pick<CouponRow, 'discount_type' | 'discount_value'>): number {
+  const listAmount = roundMoney(baseAmount);
+  const raw = coupon.discount_type === 'percent'
+    ? listAmount * Number(coupon.discount_value) / 100
+    : Number(coupon.discount_value);
+  return roundMoney(Math.max(0, Math.min(listAmount, raw)));
+}
 
 /** Admin view: every coupon plus its redemption count. */
 export async function listCoupons(): Promise<CouponView[]> {
@@ -99,6 +123,11 @@ export async function validateCoupon(
   if (!row.active) {
     return { ok: false, error: 'That coupon is no longer active.', status: 409, code: 'COUPON_INACTIVE' };
   }
+  // Hidden codes are never listed, but remain valid when typed. A code aimed at one owner is
+  // rejected for everyone else — visibility is a control, not a secret for specific_user.
+  if (row.visibility === 'specific_user' && row.target_owner_id !== ownerId) {
+    return { ok: false, error: 'This coupon is not available for your account.', status: 403, code: 'COUPON_NOT_FOR_YOU' };
+  }
   if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
     return { ok: false, error: 'That coupon has expired.', status: 409, code: 'COUPON_EXPIRED' };
   }
@@ -120,12 +149,55 @@ export async function validateCoupon(
   }
 
   const listAmount = roundMoney(baseAmount);
-  const rawDiscount = row.discount_type === 'percent'
-    ? listAmount * Number(row.discount_value) / 100
-    : Number(row.discount_value);
-  const discount = roundMoney(Math.max(0, Math.min(listAmount, rawDiscount)));
+  const discount = couponDiscountFor(listAmount, row);
   const payable = roundMoney(Math.max(0, listAmount - discount));
   return { ok: true, coupon: row, listAmount, discount, payable, free: payable === 0 };
+}
+
+/**
+ * Codes shown in the owner's picker: active, unexpired, visible to this owner (public or their
+ * own specific_user codes), and not already redeemed under once_per_user rules. Hidden codes
+ * never appear here — they are usable only by typing the exact code.
+ */
+export async function availableCouponsForOwner(
+  ownerId: string,
+  baseAmount: number,
+): Promise<AvailableCoupon[]> {
+  const [{ data: coupons, error }, { data: used }] = await Promise.all([
+    supabaseAdminEngine.from('subscription_coupons')
+      .select('*')
+      .eq('active', true)
+      .in('visibility', ['public', 'specific_user'])
+      .order('created_at', { ascending: false }),
+    supabaseAdminEngine.from('coupon_redemptions')
+      .select('coupon_id')
+      .eq('owner_id', ownerId)
+      .eq('single_use', true),
+  ]);
+  if (isCouponSchemaError(error)) throw Object.assign(new Error(COUPON_SCHEMA_MESSAGE), { code: error.code });
+  if (error) throw error;
+  const usedIds = new Set((used || []).map((r) => r.coupon_id));
+  const now = Date.now();
+  const listAmount = roundMoney(baseAmount);
+  const out: AvailableCoupon[] = [];
+  for (const raw of coupons || []) {
+    const c = raw as CouponRow;
+    if (c.visibility === 'specific_user' && c.target_owner_id !== ownerId) continue;
+    if (c.expires_at && new Date(c.expires_at).getTime() < now) continue;
+    if (c.usage_mode === 'single_per_user' && usedIds.has(c.id)) continue;
+    const discount = couponDiscountFor(listAmount, c);
+    out.push({
+      code: c.code,
+      discountType: c.discount_type,
+      discountValue: Number(c.discount_value),
+      usageMode: c.usage_mode,
+      discount,
+      payable: roundMoney(Math.max(0, listAmount - discount)),
+      free: discount >= listAmount,
+      expiresAt: c.expires_at,
+    });
+  }
+  return out;
 }
 
 /**

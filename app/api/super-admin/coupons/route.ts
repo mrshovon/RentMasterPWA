@@ -4,7 +4,7 @@ import { supabaseAdminEngine } from '@/lib/supabase-server';
 import { apiError } from '@/lib/api-response';
 import {
   listCoupons, normaliseCouponCode, isCouponSchemaError, COUPON_SCHEMA_MESSAGE,
-  type DiscountType, type UsageMode,
+  type CouponVisibility, type DiscountType, type UsageMode,
 } from '@/lib/coupons';
 
 // =====================================================================================
@@ -14,7 +14,7 @@ import {
 // =====================================================================================
 
 export function parseCouponBody(body: any):
-  | { ok: true; data: { code: string; discount_type: DiscountType; discount_value: number; usage_mode: UsageMode; active: boolean; expires_at: string | null } }
+  | { ok: true; data: { code: string; discount_type: DiscountType; discount_value: number; usage_mode: UsageMode; visibility: CouponVisibility; target_owner_id: string | null; active: boolean; expires_at: string | null } }
   | { ok: false; error: string } {
   const code = normaliseCouponCode(body?.code);
   if (!code) return { ok: false, error: 'Use 2–40 letters, digits, dashes or underscores for the code.' };
@@ -37,6 +37,17 @@ export function parseCouponBody(body: any):
   if (usageMode !== 'multi' && usageMode !== 'single_per_user') {
     return { ok: false, error: 'Choose multi-use or once per user.' };
   }
+  const visibility: CouponVisibility = body?.visibility === undefined ? 'public' : body.visibility;
+  if (visibility !== 'public' && visibility !== 'specific_user' && visibility !== 'hidden') {
+    return { ok: false, error: 'Choose public, specific owner, or code only.' };
+  }
+  let targetOwnerId: string | null = null;
+  if (visibility === 'specific_user') {
+    targetOwnerId = String(body?.target_owner_id ?? '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetOwnerId)) {
+      return { ok: false, error: 'Choose the owner who may use this coupon.' };
+    }
+  }
   let expiresAt: string | null = null;
   if (body?.expires_at) {
     const d = new Date(body.expires_at);
@@ -50,6 +61,8 @@ export function parseCouponBody(body: any):
       discount_type: discountType,
       discount_value: Math.round(value * 100) / 100,
       usage_mode: usageMode,
+      visibility,
+      target_owner_id: targetOwnerId,
       active: body?.active !== false,
       expires_at: expiresAt,
     },
